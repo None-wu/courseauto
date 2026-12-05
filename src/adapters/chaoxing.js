@@ -784,9 +784,25 @@
     });
     Array.from(el.querySelectorAll('textarea')).forEach(pushPlain);
     Array.from(el.querySelectorAll('input[type=text], input:not([type])')).forEach(pushPlain);
+    // 有的页面把编辑器/输入框渲染在题目容器之外 → 扩大到整页再找一次。
+    // 但绝不能碰"其他题"的作答框:旧版抓全页第一个,把第 4 题的答案写进第 3 题的框里
+    // (串题 + 本题留空),回读还都"有内容",空题就这么交上去了
+    const inOtherQuiz = (node) => {
+      try {
+        const root = node.closest && node.closest(QUIZ_ITEM_SEL);
+        return !!(root && root !== el && !el.contains(root));
+      } catch (e) { return false; }
+    };
+    if (!rich.length) {
+      scanFrames(document);
+      Array.from(document.querySelectorAll('[contenteditable="true"], .edui-body, .ql-editor, .w-e-text, .cke_editable'))
+        .filter((n) => !inOtherQuiz(n))
+        .forEach((n) => pushRich(n.ownerDocument, n));
+    }
     if (!plain.length) {
-      Array.from(document.querySelectorAll('textarea')).forEach(pushPlain);
-      Array.from(document.querySelectorAll('.questionLi input[type=text], .TiMu input[type=text]')).forEach(pushPlain);
+      Array.from(document.querySelectorAll('textarea')).filter((n) => !inOtherQuiz(n)).forEach(pushPlain);
+      Array.from(document.querySelectorAll('.questionLi input[type=text], .TiMu input[type=text]'))
+        .filter((n) => !inOtherQuiz(n)).forEach(pushPlain);
     }
     return { rich, plain };
   }
@@ -814,22 +830,26 @@
     } catch (e) { /* ignore */ }
   }
   function stripTags(s) { return String(s || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ''); }
-  // UEditor 官方 API:能同步编辑器内部状态(提交时才带得走)
-  function tryUE(win, text, need) {
+  // 判断 UEditor 实例是否属于本题容器 el:整页的 UE.instants 是全站共享的,
+  // 不按容器归属过滤,就会把别的题的编辑器当成自己的写(答案串题)
+  function ueOwnedBy(el, ed) {
+    try {
+      const c = ed && (ed.container || ed.textarea);
+      return !!(c && el && (el.contains(c) || c.contains(el)));
+    } catch (e) { return false; }
+  }
+  // 收集属于本题容器的 UEditor 实例(创建顺序≈页面顺序,多空多编辑器时按此对齐各空)
+  function ueEditorsOf(win, el) {
+    const out = [];
     try {
       const UE = win && win.UE;
-      if (!UE || !UE.instants) return false;
-      return Object.keys(UE.instants).some((k) => {
+      if (!UE || !UE.instants || !el) return out;
+      Object.keys(UE.instants).forEach((k) => {
         const ed = UE.instants[k];
-        if (!ed || typeof ed.setContent !== 'function') return false;
-        if (typeof ed.getContent === 'function') {
-          const cur = stripTags(ed.getContent());
-          if (cur.length >= need(text) && cur.indexOf(text.slice(0, 6)) >= 0) return true;  // 已经写好了
-        }
-        ed.setContent(text);
-        return typeof ed.getContent === 'function' && stripTags(ed.getContent()).length >= need(text);
+        if (ed && typeof ed.setContent === 'function' && ueOwnedBy(el, ed)) out.push(ed);
       });
-    } catch (e) { return false; }
+    } catch (e) { /* ignore */ }
+    return out;
   }
   function setPlain(t, val) {
     try {
@@ -844,44 +864,64 @@
     const texts = (answerArr || []).map((a) => cl(clean(String(a == null ? '' : a)).replace(/^第.空[:：]?/, ''))).filter(Boolean);
     if (!texts.length) return false;
     const need = (t) => Math.min(6, t.length);
+    // 答案数少于作答框数时按框循环补位(宁可重复也不留空框,空题会被逐空回读拦下)
+    const at = (i) => texts[i % texts.length];
+    // 整题只有一个作答框却解析出多个空(新版作业一张题一个富文本框):
+    // 只填 texts[0] 会丢掉其余空,把各空答案串起来填
+    const joinedText = texts.length > 1 ? texts.join(',') : texts[0];
+    let filled = false;
 
-    // ① UEditor 官方 API 最优先(能同步编辑器内部状态,提交时带得走)
-    if (tryUE(win, texts[0], need)) return true;
+    // ① UEditor 官方 API 最优先(能同步编辑器内部状态,提交时带得走)。
+    //    只写属于本题容器的编辑器:单编辑器整段填,多空多编辑器逐框对齐
+    const eds = ueEditorsOf(win, el);
+    if (eds.length === 1) {
+      const ed = eds[0];
+      try {
+        const cur = typeof ed.getContent === 'function' ? stripTags(ed.getContent()) : '';
+        if (!(joinedText && cur.indexOf(stripTags(joinedText)) >= 0)) ed.setContent(joinedText);
+        if (stripTags(ed.getContent()).length >= need(joinedText)) return true;
+      } catch (e) { /* 掉进下面的通用路径 */ }
+    } else if (eds.length > 1) {
+      for (let i = 0; i < eds.length; i++) {
+        try {
+          eds[i].setContent(at(i));
+          if (stripTags(eds[i].getContent()).length >= need(at(i))) filled = true;
+        } catch (e) { /* ignore */ }
+      }
+      if (filled) return true;
+    }
 
     const { rich, plain } = collectTextTargets(el);
 
-    // ② 富文本容器注入(iframe body / contenteditable)
-    for (const t of rich) {
-      writeRich(t, texts[0]);
-      if (textValueOf(t.node).length >= need(texts[0])) return true;
+    // ② 富文本容器注入(iframe body / contenteditable):逐框都写,别写完第一个就收工
+    for (let i = 0; i < rich.length; i++) {
+      writeRich(rich[i], at(i));
+      if (textValueOf(rich[i].node).length >= need(at(i))) filled = true;
     }
+    if (filled && rich.length) return true;
 
-    // ③ 可见文本框:多空填空逐框填,单框填整段
+    // ③ 可见文本框:多空逐框填(答案不够时循环补位),单框填整段
     const vis = plain.filter((t) => !t.hidden);
-    if (vis.length > 1 && texts.length > 1) {
-      let filled = 0;
-      vis.forEach((t, i) => { if (setPlain(t, texts[i] != null ? texts[i] : texts[0])) filled++; });
-      if (filled) return true;
+    for (let i = 0; i < vis.length; i++) {
+      if (setPlain(vis[i], (vis.length === 1 && texts.length > 1) ? joinedText : at(i))) filled = true;
     }
-    for (const t of vis) {
-      if (setPlain(t, texts[0])) return true;
-    }
+    if (filled) return true;
 
     // ④ 隐藏 textarea 兜底:只写值不算成功,必须 UE API 能回读确认
     for (const t of plain.filter((x) => x.hidden)) {
-      setPlain(t, texts[0]);
+      setPlain(t, joinedText);
       try {
         const name = t.node.getAttribute && t.node.getAttribute('name');
         if (name && win && win.UE && typeof win.UE.getEditor === 'function') {
           const ed = win.UE.getEditor(name);
           if (ed && typeof ed.setContent === 'function') {
-            ed.setContent(texts[0]);
-            if (stripTags(ed.getContent && ed.getContent()).length >= need(texts[0])) return true;
+            ed.setContent(joinedText);
+            if (stripTags(ed.getContent && ed.getContent()).length >= need(joinedText)) return true;
           }
         }
       } catch (e) { /* ignore */ }
     }
-    return false;
+    return filled;
   }
 
   function isVisible(el) {
@@ -1370,7 +1410,13 @@
     const els = quiz.els;
     const isWorkEl = (el) => /questionLi|mark_item|question-item|q_item/.test(el.className || '');
     const workStyle = els.every(isWorkEl);
-    log(`📝 章节测验${workStyle ? '(作业结构)' : ''},共 ${els.length} 题`, 'ok');
+    const saveOnly = CONFIG.quizSaveOnly === true;   // 仅保存 = 只点「暂存」不提交;作业模块固定仅保存,不受此项影响
+    const saveKey = saveOnly ? ((curChapterName || '') + '|' + String(iframe.src || '').slice(-60)) : '';
+    if (saveOnly && isQuizSaved(saveKey)) {
+      log('↷ 仅保存模式:这份测验此前已填答并暂存过,跳过以防重复做题', 'info');
+      return;
+    }
+    log(`📝 章节测验${workStyle ? '(作业结构)' : ''},共 ${els.length} 题${saveOnly ? '(仅保存,不提交)' : '(自动提交)'}`, 'ok');
     const tasks = [];
     for (const el of els) {
       const q = (isWorkEl(el) ? extractWorkQuestion(el) : extractQuizQuestion(el))
@@ -1407,7 +1453,13 @@
       if (!answers.length) fail = '未获取到答案';
       else {
         ok = setQuizAnswer(answers, q, el, win);
-        if (!ok) fail = `答案「${answers.join('/')}」未匹配到选项(识别出 ${q.options ? q.options.length : 0} 个选项)`;
+        // 填空题逐空回读:写入自称成功但仍有空框(写入串到别的题/漏框)时不认账,
+        // 宁可本轮不提交也不交有空没填的卷子
+        if (ok && String(q.type) === '2' && !textAnswerVerified(el)) {
+          ok = false;
+          fail = `答案「${answers.join('/')}」写入后回读发现仍有空框没内容`;
+        }
+        if (!ok && !fail) fail = `答案「${answers.join('/')}」未匹配到选项(识别出 ${q.options ? q.options.length : 0} 个选项)`;
       }
       if (ok) okCount++;
       STATS.jobsDone = okCount;
@@ -1415,15 +1467,19 @@
     }
     if (pausedMid) { log('⏸ 暂停中断:本题库未提交,已答内容保留在页面上', 'warn'); return; }
     // 填充率 = 成功填上答案的题数 / 总题数(不是准确率:对错要等平台判分才知道)
-    // 固定要求 100%:只要有一题没填上答案就不交卷,避免交半张卷被判错
+    // 自动提交模式固定要求 100%:只要有一题没填上答案就不交卷,避免交半张卷被判错
+    // 仅保存模式不交卷,没填满也照常暂存已填部分(等用户自己核对后手动提交)
     const fillPct = tasks.length ? Math.round((okCount / tasks.length) * 100) : 0;
     const missing = tasks.length - okCount;
     if (missing > 0) {
-      const reason = `填充率 ${fillPct}%(还有 ${missing}/${tasks.length} 题没填上答案)`;
-      log(`⛔ ${reason},按规则不提交(填充率必须 100%)`, 'warn');
-      recordSubmitFail({ chapter: curChapterName, node: curNodeName, reason });
-      try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
-      return;
+      if (saveOnly) {
+        log(`⚠ 填充率 ${fillPct}%(还有 ${missing}/${tasks.length} 题没填上答案),仅保存模式:暂存已填部分,不提交`, 'warn');
+      } else {
+        const reason = `填充率 ${fillPct}%(还有 ${missing}/${tasks.length} 题没填上答案)`;
+        log(`⛔ ${reason},按规则不提交(填充率必须 100%)`, 'warn');
+        try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
+        return;
+      }
     }
     // 提交前回读:okCount 只统计"调用作答成功",不代表页面真的记录上了答案。
     // 这里再按页面当前状态逐题确认一遍,漏的补答一次;补完仍漏才放弃提交(避免交半张卷)
@@ -1434,7 +1490,8 @@
       log(`🔍 提交前回读:${replied}/${tasks.length} 题确实已填入作答,补答 ${tasks.length - replied} 题...`, 'warn');
       for (const t of tasks) {
         if (runAborted()) { log('⏸ 已暂停,本题库未提交', 'warn'); return; }
-        if (isAnsweredEl(t.el)) continue;
+        const done = (String(t.q.type) === '2') ? textAnswerVerified(t.el) : isAnsweredEl(t.el);
+        if (done) continue;
         let ans = [];
         try { ans = await getAnswers(t.q); } catch (e) { ans = []; }
         if (ans.length && setQuizAnswer(ans, t.q, t.el, win)) log('  补答成功', 'ok');
@@ -1442,13 +1499,44 @@
       }
       replied = countReplied(tasks);
       if (replied < tasks.length) {
-        const reason = `回读校验只确认 ${replied}/${tasks.length} 题已作答(其余题页面没记录选择)`;
-        log(`⛔ ${reason},按规则不提交`, 'warn');
-        recordSubmitFail({ chapter: curChapterName, node: curNodeName, reason });
-        try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
-        return;
+        if (saveOnly) {
+          log(`⚠ 回读校验只确认 ${replied}/${tasks.length} 题已作答,仅保存模式:暂存已填部分,不提交`, 'warn');
+        } else {
+          const reason = `回读校验只确认 ${replied}/${tasks.length} 题已作答(其余题页面没记录选择)`;
+          log(`⛔ ${reason},按规则不提交`, 'warn');
+          try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
+          return;
+        }
       }
       log(`✓ 回读校验通过:${replied}/${tasks.length} 题页面均已记录作答`, 'ok');
+    }
+    if (saveOnly) {
+      // 仅保存模式:只点「暂存/保存」,绝不提交;答案留在页面上等用户核对后手动交
+      await randomSleep(CONFIG.submitDelayMin, CONFIG.submitDelayMax);
+      log(`💾 仅保存模式:已填写 ${okCount}/${tasks.length} 题,点击「暂存」,不自动提交`, 'ok');
+      // 提交/暂存入口可能定义在题目窗口,也可能在父级页(同提交流程的查找链)
+      const chain = [win];
+      try { if (win.parent && win.parent !== win) chain.push(win.parent); } catch (e) { /* 跨域忽略 */ }
+      try {
+        const p2 = chain[chain.length - 1].parent;
+        if (p2 && p2 !== chain[chain.length - 1] && chain.indexOf(p2) < 0) chain.push(p2);
+      } catch (e) { /* 跨域忽略 */ }
+      let saved = false;
+      for (const w of chain) {
+        if (clickButtonByText(w, ['暂存', '保存'])) { saved = true; break; }
+      }
+      if (saved) {
+        await sleep(1);
+        // 暂存可能弹确认框,点掉;找不到就算了(有的版本点完直接生效)
+        for (const w of chain) { if (clickButtonByText(w, ['确定', '确认'])) break; }
+        log('✓ 已点击暂存,答案已保存在页面上(未提交)', 'ok');
+        // 记账:下次章节扫描认得这个节点已暂存过,不再重做(防「未完成」标记导致的重复刷题)
+        markQuizSaved(saveKey);
+      } else {
+        log('未找到暂存/保存按钮,已填答案保留在页面上,请手动保存', 'warn');
+        try { win.alert = () => {}; if (typeof win.noSubmit === 'function') win.noSubmit(); } catch (e) { /* ignore */ }
+      }
+      return;
     }
     {
       await randomSleep(CONFIG.submitDelayMin, CONFIG.submitDelayMax);
@@ -1496,8 +1584,7 @@
         if (ack === 'ok') {
           log('✓ 提交已确认(页面已进入已提交/结果状态)', 'ok');
         } else if (ack === 'fail') {
-          log('⛔ 两次提交后页面仍停在作答状态,判定本次没交上去', 'warn');
-          recordSubmitFail({ chapter: curChapterName, node: curNodeName, reason: '点提交后仍停在作答状态(可能需手动点确认弹窗)' });
+          log('⛔ 两次提交后页面仍停在作答状态,判定本次没交上去,需手动确认', 'warn');
           return;
         } else {
           log('🔎 没读到明确提交回执,按后续判分结果判断', 'info');
@@ -1507,7 +1594,6 @@
         await afterSubmitAccuracy(chain, { node: curNodeName || '', tasks });
       } else {
         log('未找到提交入口,请手动提交', 'warn');
-        recordSubmitFail({ chapter: curChapterName, node: curNodeName, reason: '已作答但没找到提交入口(需手动点提交)' });
       }
     }
   }
@@ -1562,8 +1648,8 @@
     }
     log(`作业填写完成(${okCount}/${els.length}),请人工检查后手动提交`);
   }
-  /* ==================== 节点定位(记「未提交」用) ==================== */
-  // 当前章节名与任务点名:让「未提交」栏直接告诉用户是哪一章的哪个节点,不用自己翻
+  /* ==================== 节点定位(日志定位用) ==================== */
+  // 当前章节名与任务点名:让运行日志直接告诉用户是哪一章的哪个节点,不用自己翻
   let curChapterName = '';
   let curNodeName = '';
   function readChapterName() {
@@ -1577,6 +1663,36 @@
       } catch (e) { /* ignore */ }
     }
     try { return String(document.title || '').split(/[-_|]/)[0].trim().slice(0, 60); } catch (e) { return ''; }
+  }
+
+  /* ==================== 仅保存模式:已暂存测验的记账 ==================== */
+  // 仅保存不提交,平台永远把这个测验任务点标成「未完成」,章节扫描会反复进来重做同一份题。
+  // 这里把"已填答并暂存过"的测验记下来(按 章节 + iframe src 尾部 认节点),扫描时直接跳过。
+  const SAVED_MAP_KEY = 'cxQuizSavedMap';
+  function loadSavedMap() {
+    try {
+      const raw = (typeof GM_getValue !== 'undefined')
+        ? GM_getValue(SAVED_MAP_KEY, '{}')
+        : (localStorage.getItem(SAVED_MAP_KEY) || '{}');
+      const m = JSON.parse(raw || '{}');
+      return (m && typeof m === 'object') ? m : {};
+    } catch (e) { return {}; }
+  }
+  function markQuizSaved(key) {
+    if (!key) return;
+    try {
+      const m = loadSavedMap();
+      m[key] = Date.now();
+      const ks = Object.keys(m).sort((a, b) => m[a] - m[b]);
+      while (ks.length > 500) delete m[ks.shift()];   // 只留最近 500 条,防无限膨胀
+      const raw = JSON.stringify(m);
+      if (typeof GM_setValue !== 'undefined') GM_setValue(SAVED_MAP_KEY, raw);
+      else localStorage.setItem(SAVED_MAP_KEY, raw);
+    } catch (e) { /* ignore */ }
+  }
+  function isQuizSaved(key) {
+    if (!key) return false;
+    try { return !!loadSavedMap()[key]; } catch (e) { return false; }
   }
 
   /* ==================== 提交后准确率检测(仅「可重复提交」节点) ==================== */
@@ -1759,19 +1875,51 @@
       if (el.querySelector('.check_answer, .checkAnswer, .cur, .selected, .choiceCheck, .on, .active')) return true;
       // 填空/简答:输入框里有内容
       const inputs = Array.from(el.querySelectorAll('textarea, input[type=text], input:not([type])'));
-      if (inputs.length) return inputs.some((n) => String(n.value || '').trim().length > 0);
+      if (inputs.some((n) => String(n.value || '').trim().length > 0)) return true;
+      // 富文本编辑器(UEditor/Quill 等):顶层 textarea 只是隐藏摆设且值常为空,
+      // 正文在 iframe 里的 contenteditable body —— 不查这里,填空题填成功了也永远
+      // "回读不到已作答",整卷被卡成"页面没记录选择"而拒绝提交
+      for (const f of el.querySelectorAll('iframe')) {
+        try {
+          const bd = f.contentDocument && f.contentDocument.body;
+          if (bd && (bd.isContentEditable || /edui|ueditor|cke|ql-editor|w-e-text/i.test(String(f.className || '') + ' ' + String(f.id || '')))) {
+            if (String(bd.innerText || bd.textContent || '').replace(/\s+/g, '').length > 0) return true;
+          }
+        } catch (e) { /* 跨域跳过 */ }
+      }
+      // 页内直接渲染(不经 iframe)的富文本框
+      for (const n of el.querySelectorAll('[contenteditable="true"], .ql-editor, .w-e-text, .cke_editable')) {
+        if (String(n.innerText || n.textContent || '').replace(/\s+/g, '').length > 0) return true;
+      }
       // 页面自带的答案隐藏域(提交时页面读的就是它)
       const hid = Array.from(el.querySelectorAll('input[name^=answer], input[id^=answer], .answerStr, .answer_str, .answerContent'));
       if (hid.length) return hid.some((n) => String(n.value !== undefined && n.value !== null ? n.value : n.textContent || '').trim().length > 0);
+      // 有输入框但(含富文本在内)全为空 → 视为未作答
+      if (inputs.length) return false;
     } catch (e) { /* ignore */ }
     return false;
   }
 
-  // 数一下"页面上确实已填入作答"的题数
+  // 填空题逐空回读:本题容器里每个可见作答框都必须有内容。
+  // 旧回读只看"有没有一点内容",一题两个空只填上一个也算"已作答" → 空着半个卷子交了。
+  // 找不到任何作答框时退回通用判据 isAnsweredEl(判不准时宽松,不把页面卡死)
+  function textAnswerVerified(el) {
+    try {
+      const { rich, plain } = collectTextTargets(el);
+      const targets = rich.concat(plain.filter((t) => !t.hidden));
+      if (!targets.length) return isAnsweredEl(el);
+      return targets.every((t) => String(textValueOf(t.node) || '').replace(/\s+/g, '').length > 0);
+    } catch (e) { return isAnsweredEl(el); }
+  }
+
+  // 数一下"页面上确实已填入作答"的题数(填空题按逐空标准)
   function countReplied(tasks) {
     let n = 0;
     for (const t of tasks) {
-      try { if (isAnsweredEl(t.el)) n++; } catch (e) { /* ignore */ }
+      try {
+        const done = (String(t.q.type) === '2') ? textAnswerVerified(t.el) : isAnsweredEl(t.el);
+        if (done) n++;
+      } catch (e) { /* ignore */ }
     }
     return n;
   }
@@ -1914,8 +2062,7 @@
     }
     if (!res) {
       if (redo) {
-        log('📊 等了 ' + waited + 's 仍没读到判分结果,无法判断准确率(不自动重做)', 'warn');
-        recordSubmitFail({ chapter: curChapterName, node: node, reason: '提交后没读到判分结果(可能没提交成功),需人工确认' });
+        log('📊 等了 ' + waited + 's 仍没读到判分结果,无法判断准确率(不自动重做,请人工确认)', 'warn');
       } else {
         log('📊 未读到判分结果(此节点多半不支持重复提交),不做准确率后续处理', 'info');
       }
@@ -1941,7 +2088,6 @@
       log(wrongCnt > 0 ? '⚠ 有 ' + wrongCnt + ' 道错题,但该节点没有「重做」入口(不可重复提交),只记录结果'
         : '⚠ 准确率不达标,但该节点没有「重做」入口(不可重复提交),不再处理', 'warn');
       if (wrongCnt > 0) {
-        recordSubmitFail({ chapter: curChapterName, node: node, reason: '有 ' + wrongCnt + ' 道错题,但该节点不可重复提交(无重做入口)' });
         if (wrongs.length) {
           // 修不了也先把正确答案写进错题本:下次遇到同题直接答对,不算白跑
           wrongs.forEach((it) => { if (it.right) recordFix(it.q, [it.right]); });
@@ -1951,14 +2097,12 @@
       return;
     }
     if ((redoCounts[nodeKey] || 0) >= redoMax) {
-      log('⛔ 该节点已自动重做 ' + redoCounts[nodeKey] + ' 次仍未通过,停止重做,记入「未提交」栏人工处理', 'warn');
-      recordSubmitFail({ chapter: curChapterName, node: node, reason: '自动重做 ' + redoCounts[nodeKey] + ' 次仍未达到准确率要求' });
+      log('⛔ 该节点已自动重做 ' + redoCounts[nodeKey] + ' 次仍未通过,停止重做,需人工处理', 'warn');
       return;
     }
     // ③ 只重问判错的题(不全卷重来):结果页给了正确答案就直接用,比再问一次 AI 更准
     if (!wrongs.length) {
-      log('⚠ 有错题但结果页没暴露错题明细(定位不到具体哪几题错),不做整卷重问,记入「未提交」栏人工核对', 'warn');
-      recordSubmitFail({ chapter: curChapterName, node: node, reason: '准确率 ' + res.pct + '%(错 ' + wrongCnt + ' 道),但结果页未暴露错题明细,无法只修正错题' });
+      log('⚠ 有错题但结果页没暴露错题明细(定位不到具体哪几题错),不做整卷重问,需人工核对', 'warn');
       return;
     }
     log('📕 开始单独处理错题(共 ' + wrongs.length + ' 题,其余题不动)', 'warn');
@@ -2351,6 +2495,16 @@
       }
       return jobFinished(icon);
     };
+    // 仅保存模式:已暂存过的测验,平台永远标「未完成」,这里当作已处理,
+    // 否则复检轮会反复进来重做同一份题(仅保存与任务点完成检测的冲突就在这)
+    const iconSaved = (ic) => {
+      if (!CONFIG.quizSaveOnly) return false;
+      try {
+        const f = ic.parentElement ? ic.parentElement.querySelector('iframe') : null;
+        if (!f || !isWorkSrc(f.src)) return false;
+        return isQuizSaved((curChapterName || '') + '|' + String(f.src || '').slice(-60));
+      } catch (e) { return false; }
+    };
     const total = listIcons().length;
     if (!total) {
       log('未找到任务点图标,尝试新版知识卡片模式处理...', 'warn');
@@ -2375,12 +2529,12 @@
     for (let round = 1; round <= MAX_ROUNDS; round++) {
       if (runAborted()) return;
       const icons = listIcons();
-      const todo = icons.filter((ic) => !jobFinished(ic));
-      if (!todo.length) { left = 0; log(`✓ 本章任务点全部完成(${icons.length} 个)`, 'ok'); break; }
+      const todo = icons.filter((ic) => !jobFinished(ic) && !iconSaved(ic));
+      if (!todo.length) { left = 0; log(`✓ 本章任务点全部完成${icons.length && todo.length < icons.length ? '(含仅保存过的测验)' : ''}(${icons.length} 个)`, 'ok'); break; }
       log(`第 ${round}/${MAX_ROUNDS} 轮扫描:共 ${icons.length} 个任务点,待处理 ${todo.length} 个`);
       for (let idx = 0; idx < icons.length; idx++) {
         const icon = icons[idx];
-        if (jobFinished(icon)) continue;
+        if (jobFinished(icon) || iconSaved(icon)) continue;
         if (runAborted()) { if (PAUSED) log('⏸ 已暂停,本轮任务停止(点 ▶ 恢复)', 'warn'); return; }
         const parent = icon.parentElement;
         let iframe = parent ? parent.querySelector('iframe') : null;
@@ -2440,42 +2594,20 @@
       await waitIconsSettled(cardsWin);
       if (runAborted()) return;
       const nowIcons = listIcons();
-      left = nowIcons.filter((ic) => !jobFinished(ic)).length;
+      left = nowIcons.filter((ic) => !jobFinished(ic) && !iconSaved(ic)).length;
       log(`第 ${round} 轮结束:${nowIcons.length - left}/${nowIcons.length} 个任务点已完成`, left ? 'warn' : 'ok');
       if (!left) break;
       if (round < MAX_ROUNDS) log(`🔁 还有 ${left} 个任务点未完成,开始复检第 ${round + 1} 轮`, 'warn');
     }
     if (runAborted()) return;
     if (left > 0) {
-      // 没做完就不切章:切走了这些节点下一轮不会自动回来,只会一直空着
-      log(`⛔ 复检 ${MAX_ROUNDS} 轮后仍有 ${left} 个任务点未完成,本章先不切换下一章`, 'warn');
-      const unfin = listIcons().filter((ic) => !jobFinished(ic));
-      for (const ic of unfin) {
-        let n = '';
-        let src = '';
-        try {
-          const f = ic.parentElement ? ic.parentElement.querySelector('iframe') : null;
-          const d = f ? JSON.parse(f.getAttribute('data') || '{}') : {};
-          n = d.name || d.title || (f ? String(f.src).slice(-40) : '');
-          src = f ? String(f.src || '') : '';
-        } catch (e) { /* ignore */ }
-        // 按类型给准确原因:文档任务点失败和视频失败完全是两回事,统一写"视频卡住"会把人带偏
-        let reason = '多轮复检仍未完成';
-        if (/\/ananas\/modules\/video\//.test(src)) reason = '视频任务点未完成(未播到结尾,或被平台判定无效:倍速/静音风控)';
-        else if (/\/ananas\/modules\/audio\//.test(src)) reason = '音频任务点未完成(未播到结尾)';
-        else if (/\/ananas\/modules\/(pdf|ppt|pptx|doc|word)\//.test(src)) reason = '文档任务点未上报完成(需逐页翻到末页并停留足够时长)';
-        else if (isWorkSrc(src)) reason = '测验未提交或未达提交条件(填充率未满/判分页未通过)';
-        else if (!src) reason = '任务点 iframe 未加载出来(卡片懒加载失败,可刷新页面重试)';
-        else if (src) reason = '未知任务类型未完成: ' + src.slice(-60);
-        recordSubmitFail({ chapter: curChapterName, node: n || '未知任务点', reason });
-      }
-      // 卡住的节点已经记进「未提交」清单,不停在这一章(否则整门课一动不动)
+      log(`⛔ 复检 ${MAX_ROUNDS} 轮后仍有 ${left} 个任务点未完成,具体是哪些节点见上方各轮日志`, 'warn');
       if (CONFIG.autoJump) {
-        log('⏭ 本章仍有任务点未完成,已记入面板「未提交」栏,继续下一章', 'warn');
+        log('⏭ 继续下一章(未完成的节点不会自动回来重试,需人工处理)', 'warn');
         await switchNextChapter('下一章');
         return;
       }
-      log('⛔ 自动切章已关闭,停在本章(未完成的节点见「未提交」栏)', 'warn');
+      log('⛔ 自动切章已关闭,停在本章', 'warn');
       return;
     }
     log(`本章扫描结束(共 ${total} 个任务点)`, 'ok');

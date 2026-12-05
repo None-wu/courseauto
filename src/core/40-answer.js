@@ -84,8 +84,8 @@
   }
 
   function parseAIAnswer(type, content) {
-    // 去 markdown 标记,全角字母转半角
-    let text = String(content || '').trim()
+    // 去 markdown 标记,全角字母转半角;先剥掉思考模型的标准 <think> 思考块
+    let text = String(content || '').replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '\n').trim()
       .replace(/[*_`#>]/g, '')
       .replace(/[Ａ-Ｈａ-ｈ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));
     const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -93,13 +93,23 @@
     switch (String(type)) {
       case '3': {
         // 语义归一:正确/错误、对/错、√/×、T/F、true/false 都认(带句号、带解释也认)。
-        // 注意不能"默认正确":AI 只回选项字母时,交给作答环节按选项映射,否则会 50% 蒙错
-        const t = text.replace(/\s+/g, '');
-        const isFalse = /错误|不对|不正确|×|✗|false|^否|^不是|^错/i.test(t);
-        const isTrue = /正确|√|✓|true|^对|^是/i.test(t) && !/不(正确|对|是)|^不是/.test(t);
-        if (isFalse && !isTrue) return ['错误'];
-        if (isTrue && !isFalse) return ['正确'];
-        return [firstLine];
+        // 注意不能"默认正确":AI 只回选项字母时,交给作答环节按选项映射,否则会 50% 蒙错。
+        // 深度思考模型会把"已思考…可能正确…"的过程文本放在前面,最终答案在末尾:
+        // 从最后一个非空行往前找,第一个能确定语义的行才是答案(思考行不再污染判断)
+        const ls = text.split('\n').map((s) => s.trim()).filter(Boolean);
+        const sense = (s) => {
+          const t = s.replace(/\s+/g, '');
+          const isFalse = /错误|不对|不正确|×|✗|false|^否|^不是|^错/i.test(t);
+          const isTrue = /正确|√|✓|true|^对|^是/i.test(t) && !/不(正确|对|是)|^不是/.test(t);
+          if (isFalse && !isTrue) return '错误';
+          if (isTrue && !isFalse) return '正确';
+          return '';
+        };
+        for (let i = ls.length - 1; i >= 0; i--) {
+          const v = sense(ls[i]);
+          if (v) return [v];
+        }
+        return [sense(text) || ls[0] || text];
       }
       case '1': {
         // 先认"整行只有字母与分隔符"的形式:ABD / A、B、D / A,B,D / A B D / (ABD) / ABD。
@@ -126,7 +136,26 @@
         // 取最后一个独立字母(思考过程开头提到的选项不算,结论在末尾)
         return all.length ? [all[all.length - 1].replace(/[^A-Ha-h]/g, '').toUpperCase()] : [firstLine];
       }
-      case '2': return text.split(/[|｜;；]/).map((s) => s.trim()).filter(Boolean);
+      case '2': {
+        // 深度思考模型的思考过程会整段混进回复(里面 "1.82×10^9" 这类数字按分隔符
+        // 硬拆会被当成空内容填进答题框 → 乱填思考文本)。处理:
+        // ① 认「最终/答案是」这类收尾标记,取最后一个标记之后的内容当答案区;
+        // ② 剩余多行时取最后一个非空行(答案在末尾);③ 再按 | ; 分隔符拆空
+        let body = text;
+        let lastMark = null;
+        const markRe = /(?:最终|最终答案|所以答案是?|因此答案是?|答案[是为]?)[:：.。]?\s*/g;
+        let mm;
+        while ((mm = markRe.exec(body)) !== null) lastMark = mm;
+        if (lastMark) {
+          const after = body.slice(lastMark.index + lastMark[0].length).trim();
+          if (after) body = after;
+        }
+        // 纯口头收尾词不算答案("最终。""好。"这类)
+        const TAIL_JUNK = /^(最终|好了?|好的?|嗯+|OK|done)[。.、!！]?\s*$/i;
+        const ls = body.split('\n').map((s) => s.trim()).filter((s) => s && !TAIL_JUNK.test(s));
+        const src = ls.length ? ls[ls.length - 1] : body;
+        return src.split(/[|｜;；]/).map((s) => s.trim()).filter(Boolean);
+      }
       default: return [text];
     }
   }
@@ -429,11 +458,42 @@
     return out;
   }
 
+  // 从整卷回复里剥掉思考过程,只留答案区:
+  // 按"连续的「题号.」行"分块(<think> 块先删掉),取最后一个以题号 1 开头的块;
+  // 找不到这种块时退而取最后一个 ≥2 行的块;回复被压成一行(无行结构)时原样返回,
+  // 交给 parseBatchAnswers 的「题号.」正则兜底
+  function extractAnswerBlock(raw) {
+    let t = String(raw || '').replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '\n').trim();
+    if (!t) return '';
+    t = t.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0));   // 全角数字转半角
+    const groups = [];
+    let cur = null;
+    t.split('\n').map((s) => s.trim()).forEach((line) => {
+      if (/^\d{1,3}\s*[\.、:：)\]]\s*\S/.test(line)) {
+        if (!cur) { cur = []; groups.push(cur); }
+        cur.push(line);
+      } else if (line) {
+        cur = null;   // 非编号的非空行打断连续块(空行不断开)
+      }
+    });
+    if (!groups.length) return t;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      if (/^1\s*[\.、]/.test(groups[i][0])) return groups[i].join('\n');
+    }
+    const multi = groups.filter((g) => g.length >= 2);
+    return multi.length ? multi[multi.length - 1].join('\n') : t;
+  }
+
   // 把 AI 的整卷回复按「题号.答案」拆成与 tasks 等长的答案数组(没解析到的位置为 null)
   // 兼容两种形态:
   // ① 多行:1.A\n2.C\n...(正常);② 压平一行:1.A 2.C 3.B...(回复被压平或 AI 单行输出)。
   // 每个答案取到"下一个题号标记或结尾"为止,而不是行尾 —— 一行多题也能全部拆出
   function parseBatchAnswers(raw, tasks) {
+    // 深度思考模型(元宝/DeepSeek R1 等)会把思考过程一起回传:思考里出现 "1.82×10^9"
+    // 这类数字会被「题号.答案」正则当成第 1 题的答案,思考文本就被填进了答题框。
+    // 整卷回复有固定行结构:答案区是"连续的「题号.」行"(思考里的编号行通常是孤行),
+    // 所以先取「最后一个以题号 1 开头的连续编号行块」当答案区,再交给正则逐题拆
+    raw = extractAnswerBlock(raw);
     const rawMap = new Array(tasks.length).fill(null);
     const re = /(\d{1,3})\s*[\.、:：)\]]\s*([\s\S]*?)(?=(?:^|\s)\d{1,3}\s*[\.、:：)\]]|$)/g;
     // 元宝等站会把「展开/复制/收起」等 UI 按钮文字混进回复,逐行剥掉再入库

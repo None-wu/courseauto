@@ -162,50 +162,6 @@
       logLines.push({ line: '🤖 自动做题:请点 ⚙ → 勾选「网页 AI 答题」并保持 AI 网页已登录', level: 'warn' });
     }
     renderLogs();
-    // 未提交记录仍在日志里提示一次(统计栏已移除)
-    if (submitFailCount() > 0) {
-      log(`📕 有 ${submitFailCount()} 个任务点未成功提交(详见日志与本地记录)`, 'warn');
-    }
-  }
-
-  // 未成功提交的任务点清单:不塞进普通日志(会被后续日志冲走),单独渲染
-  function showSubmitFails() {
-    initPanel();
-    const logsEl = document.getElementById('cxLogs');
-    if (!logsEl) return;
-    const list = SUBMIT_FAILS.slice(-30);
-    if (!list.length) {
-      logsEl.innerHTML = '<div class="ok"><span class="m">✅ 没有未成功提交的任务点</span></div>';
-      return;
-    }
-    const fmtTime = (t) => {
-      try { return new Date(t).toLocaleString('zh-CN', { hour12: false }); } catch (e) { return String(t); }
-    };
-    logsEl.innerHTML =
-      '<div class="warn"><span class="m">📕 未成功提交的任务点(共 ' + submitFailCount() + ' 条,最新在前)</span></div>' +
-      list.slice().reverse().map((it) =>
-        '<div class="err"><span class="m">' + escHtml(fmtTime(it.t)) + ' · ' +
-        escHtml(it.chapter || '(未知章节)') + ' / ' + escHtml(it.node || '(未知节点)') +
-        '<br>原因:' + escHtml(it.reason || '未知') + '</span></div>'
-      ).join('') +
-      '<div class="ok"><span class="m">点日志区右上「▼」返回运行日志;清空请点下方按钮</span></div>' +
-      '<div style="display:flex;gap:8px;margin:6px 0"><button id="cxFailCopy" type="button" style="flex:1;cursor:pointer;background:rgba(255,255,255,0.1);color:#fafafa;border:1px solid rgba(255,255,255,0.25);border-radius:6px;padding:5px 8px;font:12px inherit">复制清单</button>' +
-      '<button id="cxFailClear" type="button" style="flex:1;cursor:pointer;background:rgba(255,255,255,0.1);color:#fafafa;border:1px solid rgba(255,255,255,0.25);border-radius:6px;padding:5px 8px;font:12px inherit">清空记录</button></div>';
-    const copyBtn = document.getElementById('cxFailCopy');
-    if (copyBtn) copyBtn.addEventListener('click', () => {
-      const txt = SUBMIT_FAILS.map((it) => `${fmtTime(it.t)} | ${it.chapter} | ${it.node} | ${it.reason} | ${it.href || ''}`).join('\n');
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(txt).then(() => log('📕 未提交清单已复制', 'ok')).catch(() => showExportBox(txt));
-        } else showExportBox(txt);
-      } catch (e) { showExportBox(txt); }
-    });
-    const clearBtn = document.getElementById('cxFailClear');
-    if (clearBtn) clearBtn.addEventListener('click', () => {
-      clearSubmitFails();
-      log('📕 未提交记录已清空', 'ok');
-      renderLogs();
-    });
   }
 
   // 立即暂停:把当前页面(含同源 iframe)里正在播的视频/音频真正停住。
@@ -334,7 +290,13 @@
         '<div class="hint">当前 ' + Math.round((CONFIG.minAccuracy || 0) * 100) + '%:提交后准确率低于该值,就把判错的题单独再问一遍 AI 并点「重做」。仅对可重复提交的节点生效。默认 100</div></div>' +
       '<div class="field"><div class="row"><div class="label">🔁 最多自动重做(次)</div></div>' +
         '<input id="cfgAccRedoMax" type="number" step="1" min="1" max="5" style="width:120px" value="' + (CONFIG.accRedoMax || 2) + '">' +
-        '<div class="hint">同一节点最多自动重做几次(默认 2)。到上限就不再重做,记进「未提交」栏等人工处理,避免"重做→又没过→再重做"死循环</div></div>' +
+        '<div class="hint">同一节点最多自动重做几次(默认 2)。到上限就不再重做,日志会提示需人工处理,避免"重做→又没过→再重做"死循环</div></div>' +
+      '<div class="sec">📝 章节测验提交方式</div>' +
+      '<div class="field"><div class="row"><div class="label">作答完成后的动作</div></div>' +
+        '<div style="display:flex;gap:8px;margin-top:6px">' +
+        '<button id="cfgQuizSubmit" type="button"' + (!CONFIG.quizSaveOnly ? '' : ' class="ghost"') + '>🚀 自动提交</button>' +
+        '<button id="cfgQuizSave" type="button"' + (CONFIG.quizSaveOnly ? '' : ' class="ghost"') + '>💾 仅保存</button></div>' +
+        '<div class="hint">自动提交(默认):章节测验填完后自动点「提交」并做准确率检测。仅保存:填完后只点「暂存」,不提交,由你自己核对后手动交(没填满也会暂存已填部分)。作业模块固定「仅保存」,不受此项影响</div></div>' +
       '<div class="sec">🔧 其他</div>' +
       '<div class="field"><div class="row"><div class="label">📖 自动切章</div>' +
         '<input id="cfgJump" type="checkbox" ' + (CONFIG.autoJump ? 'checked' : '') + '></div>' +
@@ -395,11 +357,26 @@
       saveConfig(CONFIG);
       applyStopClock();   // 定时关闭改动立即生效(不用刷新页面)
       log('配置已保存(倍速 ' + CONFIG.speed + 'x, 网页AI ' + (CONFIG.webAiEnabled ? '开' : '关') +
+        ', 章节测验 ' + (CONFIG.quizSaveOnly ? '仅保存' : '自动提交') +
         ', 准确率 ≥ ' + Math.round(CONFIG.minAccuracy * 100) + '%' +
         ', 定时关闭 ' + stopClockText() + ')', 'ok');
       panel.remove();
     });
     document.getElementById('cfgClose').addEventListener('click', () => panel.remove());
+    // 章节测验提交方式:两个互斥按键,选中态高亮、未选中态 ghost;点「保存」才落盘
+    {
+      const btnSub = document.getElementById('cfgQuizSubmit');
+      const btnSave = document.getElementById('cfgQuizSave');
+      let quizSaveSel = CONFIG.quizSaveOnly === true;
+      const setMode = (save) => {
+        quizSaveSel = save;
+        btnSub.className = save ? 'ghost' : '';
+        btnSave.className = save ? '' : 'ghost';
+      };
+      btnSub.addEventListener('click', () => setMode(false));
+      btnSave.addEventListener('click', () => setMode(true));
+      document.getElementById('cfgSave').addEventListener('click', () => { CONFIG.quizSaveOnly = quizSaveSel; });
+    }
     // 打开网页 AI:必须由用户点击触发,否则浏览器会当作弹窗拦截
     document.getElementById('cfgOpenWebAI').addEventListener('click', () => {
       // 用户显式要求开窗,force 绕过「刚开过就别再开」的去重

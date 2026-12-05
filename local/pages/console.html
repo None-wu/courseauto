@@ -258,7 +258,7 @@
     <div class="cell" id="cUpd">
       <div class="k">版本更新</div>
       <div class="v" id="updTx">--</div>
-      <div class="s" id="updSub">启动时自动检测</div>
+      <div class="s" id="updSub">更新程序后先点「安装向导」重新更新脚本</div>
     </div>
     <div class="cell" id="cRelay">
       <div class="k">AI 答题中转</div>
@@ -315,9 +315,13 @@
       <div class="head">
         <span class="t">版本更新</span>
         <span class="sp"></span>
+        <span class="hint">更新程序后请先点「安装向导」重新更新脚本</span>
         <button class="btn small" id="updCheck">检查更新</button>
       </div>
       <div class="body">
+        <div id="updRemind" style="margin-bottom:10px;padding:8px 12px;border:1px solid rgba(250,204,21,.4);background:rgba(250,204,21,.09);border-radius:8px;font-size:12.5px;line-height:1.6">
+          💡 更新程序后,请先点右上角「<b>安装向导</b>」重新更新油猴脚本 —— 否则浏览器里跑的还是旧版脚本,新修复不生效
+        </div>
         <div class="ustat">
           <span class="uic" id="ubIc">&bull;</span>
           <div style="flex:1;min-width:0">
@@ -469,7 +473,7 @@
     var u = d.update || {};
     $('updTx').textContent = u.text || '检测中…';
     $('cUpd').className = 'cell' + (u.state === 'has-update' ? ' warn' : u.state === 'unreachable' ? ' bad' : u.state === 'up-to-date' ? ' ok' : '');
-    $('updSub').textContent = u.state === 'has-update' ? ('最新 v' + u.latest + ',见下方「版本更新」') : '启动时自动检测,可在下方重查';
+    $('updSub').textContent = u.state === 'has-update' ? ('最新 v' + u.latest + ',见下方「版本更新」') : '更新程序后先点「安装向导」重新更新脚本';
     fillRelay(d.port);
 
     var rl = d.relay || { asked: 0, answered: 0 };
@@ -690,7 +694,7 @@
     $('ubTitle').textContent = '发现新版本 v' + u.latest + (skipped ? '(已跳过)' : '');
       $('ubDesc').textContent = '当前 v' + cur
         + (u.asset ? (' · ' + u.asset.name + (u.asset.size ? ' ' + fmtSize(u.asset.size) : '')) : '')
-        + '。下载完关掉本程序,运行新 exe 覆盖安装即可。';
+        + '。下载完关掉本程序,运行新 exe 覆盖安装;装好后务必回到本页点右上角「安装向导」重新更新脚本,否则浏览器里跑的还是旧版。';
       $('ubDl').hidden = false;
       $('ubDl').textContent = skipped ? ('仍要下载 v' + u.latest) : ('下载新版本 v' + u.latest);
       $('ubPage').hidden = false;
@@ -755,7 +759,7 @@
           showBar(100);
           $('ubIc').textContent = '✓';
           $('ubTitle').textContent = 'v' + UPD.latest + ' 已下载完成';
-          $('ubDesc').textContent = (p.file || '') + ' —— 关掉本程序后运行它(可直接覆盖旧程序)';
+          $('ubDesc').textContent = (p.file || '') + ' —— 关掉本程序后运行它(可直接覆盖旧程序);装好后请先点右上角「安装向导」重新更新脚本';
           $('ubDl').hidden = true;
           $('ubSkip').hidden = true;
           $('ubReveal').hidden = false;

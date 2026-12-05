@@ -4,6 +4,7 @@
     autoVideo: true,       // 自动处理视频任务
     autoAudio: true,       // 自动处理音频任务
     autoWork: true,        // 自动做章节测验
+    quizSaveOnly: false,   // 章节测验作答完成后:仅保存(只点「暂存」不提交)/自动提交(默认)。作业模块固定仅保存,不受此项影响
     autoJump: true,        // 本章完成后自动切下一章
     answerIntervalMin: 0,  // 每题最小间隔(秒,0=最快)
     answerIntervalMax: 0,  // 每题最大间隔(秒,0=最快)
@@ -127,37 +128,9 @@
     } catch (e) { return null; }
   }
 
-  /* ==================== 未成功提交的任务点记录 ==================== */
-  // 交不上去(填充率不足/提交按钮没找到/提交异常)的任务点单独留档,
-  // 面板单列一栏展示,方便用户直接定位到哪个章节的哪个节点需要手动补交。
-  let SUBMIT_FAILS = [];
+  /* 未成功提交的任务点记录:已随 v1.6.1 面板精简移除,老存档里的数据也一并清掉 */
   try {
-    const raw = (typeof GM_getValue !== 'undefined') ? GM_getValue('cxSubmitFails', []) : JSON.parse(localStorage.getItem('cxSubmitFails') || '[]');
-    if (Array.isArray(raw)) SUBMIT_FAILS = raw;
-  } catch (e) { SUBMIT_FAILS = []; }
-  function recordSubmitFail(entry) {
-    try {
-      const item = {
-        t: Date.now(),
-        chapter: String(entry.chapter || ''),
-        node: String(entry.node || ''),
-        reason: String(entry.reason || ''),
-        href: String(entry.href || location.href).slice(0, 300)
-      };
-      // 同一节点重复失败只保留最后一次(按 chapter+node 去重)
-      const idx = SUBMIT_FAILS.findIndex((it) => it.chapter === item.chapter && it.node === item.node);
-      if (idx >= 0) SUBMIT_FAILS[idx] = item; else SUBMIT_FAILS.push(item);
-      if (SUBMIT_FAILS.length > 300) SUBMIT_FAILS = SUBMIT_FAILS.slice(-300);
-      if (typeof GM_setValue !== 'undefined') GM_setValue('cxSubmitFails', SUBMIT_FAILS);
-      else localStorage.setItem('cxSubmitFails', JSON.stringify(SUBMIT_FAILS));
-      log(`📕 未提交任务点已记入「未提交」栏:${item.chapter} / ${item.node}(${item.reason})`, 'err');
-    } catch (e) { /* ignore */ }
-  }
-  function clearSubmitFails() {
-    SUBMIT_FAILS = [];
-    try {
-      if (typeof GM_setValue !== 'undefined') GM_setValue('cxSubmitFails', []);
-      else localStorage.setItem('cxSubmitFails', '[]');
-    } catch (e) { /* ignore */ }
-  }
-  function submitFailCount() { return SUBMIT_FAILS.length; }
+    if (typeof GM_deleteValue === 'function') GM_deleteValue('cxSubmitFails');
+    else if (typeof GM_setValue === 'function') GM_setValue('cxSubmitFails', []);
+    else localStorage.removeItem('cxSubmitFails');
+  } catch (e) { /* ignore */ }
