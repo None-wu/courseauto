@@ -5,8 +5,8 @@
  *   node tools/set-repo.mjs None-wu courseauto
  *
  * 覆盖:src/00-meta.txt(@homepageURL/@updateURL/@downloadURL)、README 徽章与一键安装链接、
- *       package.json(repository/homepage/bugs)、extras/docs 里的 jsDelivr 地址。
- * 不动:.git / node_modules / dist / extras/backup / extras/mock(模拟页面里的示例链接)
+ *       package.json(repository/homepage/bugs)。
+ * 不动:.git / node_modules / dist / build / extras/mock(模拟页面里的示例链接)
  */
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';

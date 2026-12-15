@@ -317,7 +317,6 @@ courseauto/
 ├── extras/                       # 非程序文件
 │   ├── tests/                           # 端到端沙箱(无头浏览器 + 断言)
 │   ├── mock/                            # 模拟页:章节/视频/测验/新老结构
-│   ├── docs/                            # 模块文档 + 部署指南
 │   ├── README.md                        # 模拟站点与测试沙箱说明
 │   └── 自检-答题记录检查.js              # 浏览器控制台粘贴即用的答题记录自检工具
 ├── .github/workflows/ci.yml      # CI:构建 + 语法 + 版本一致性校验
@@ -325,17 +324,6 @@ courseauto/
 ├── LICENSE / LICENSE-MIT-upstream# 本项目许可 / 上游 MIT 保留
 └── package.json                  # 命令:setup / mock / build / pack / test
 ```
-
----
-
-## 🧩 模块文档
-
-| 模块 | 文档 | 内容 |
-|------|------|------|
-| 📝 自动答题 | [模块-自动答题.md](extras/docs/模块-自动答题.md) | 题面提取三容器、字体解密、答案通道、提示词三道保险、填选与提交策略、排错速查 |
-| 🎯 练题自测 | [模块-练题自测.md](extras/docs/模块-练题自测.md) | 双屏答疑布置、省 token 的读题法、人机分工红线、答题记录自检、错题复盘 |
-| 🚀 真实环境部署 | [部署-真实环境.md](extras/docs/部署-真实环境.md) | 一键向导、线上直装、版本发布、真实站点验证清单、故障排查表 |
-| 🌐 多平台规划 | [规划-多平台适配.md](extras/docs/规划-多平台适配.md) | 适配器接口约定与扩展思路 |
 
 ---
 
@@ -371,7 +359,6 @@ npm run test:headed # 有头模式,肉眼看流程
 - **只改 `src/`**,`userscripts/*.user.js` 是构建产物,CI 会校验"构建后仓库无改动"
 - 升版本只改 `src/00-meta.txt` 的 `@version`,构建时自动写进 `version.json`(自动更新靠它)与 `package.json`
 - 平台改版导致选择器失配时,先用 `npm run mock` 复现,改完补一条 `extras/tests/check-*.mjs` 断言再合入
-- 模块细节见 [extras/docs](extras/docs)
 
 ---
 
