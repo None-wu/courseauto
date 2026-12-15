@@ -8,6 +8,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createWriteStream } from 'node:fs';
+import { execFile } from 'node:child_process';
 
 export const REPO = (process.env.CX_REPO || 'None-wu/courseauto').replace(/^\/+|\/+$/g, '');
 const UA = 'courseauto-updater/1.0 (+https://github.com/' + REPO + ')';
@@ -276,4 +277,85 @@ export function startDownload(asset, dir) {
   };
   go(0);
   return id;
+}
+
+/* ---------------- 自覆盖安装 ----------------
+   关键事实(Windows 实测):
+     1) 正在运行的 exe 不能被删除/覆盖,但【可以被重命名】,原路径腾空后能放进新 exe,旧进程照常跑;
+     2) 本进程作为父进程拉起的子进程,在父进程退出时会被一起带走 —— 实测通过 cmd+bat
+        "延时几秒再启动新版"必然失败(新版要么根本没起,要么变成一个只有 6 个句柄的空壳进程);
+     3) explorer.exe "<exe路径>" 把一个 exe 交给桌面的 explorer 进程去启动,启动出来的进程
+        完全不在本进程树里,父进程退出后照常运行(实测通过)。
+   所以方案定为:进程内同步替换 → 写交接标记 → explorer 拉起新版 → 本进程退出。
+   交接标记(takeover.json)替代命令行参数,因为 explorer 只能传路径、给不了参数。 */
+
+// 交接标记:新版启动时读走即删。带 port/noOpen,让新实例沿用旧进程的启动方式。
+function writeTakeover(markerFile, info) {
+  if (!markerFile) return '';
+  try {
+    fs.mkdirSync(path.dirname(markerFile), { recursive: true });
+    fs.writeFileSync(markerFile, JSON.stringify(Object.assign({ at: Date.now() }, info || {}), null, 2), 'utf8');
+    return markerFile;
+  } catch { return ''; }
+}
+
+// 交给 explorer 启动:脱离本进程树,本进程退出不会牵连它
+function launchDetached(exePath) {
+  const explorer = path.join(process.env.WINDIR || 'C:\\Windows', 'explorer.exe');
+  try {
+    const p = execFile(explorer, [exePath], { windowsHide: true }, () => { /* explorer 退出码无意义 */ });
+    if (p && p.unref) p.unref();
+    return true;
+  } catch { return false; }
+}
+
+export function listDownloads(dir) {
+  try {
+    return fs.readdirSync(dir)
+      .filter((n) => /^courseauto-v.+\.exe$/i.test(n))
+      .map((n) => {
+        const f = path.join(dir, n);
+        try { const st = fs.statSync(f); return { name: n, file: f, size: st.size, mtime: st.mtimeMs }; }
+        catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtime - a.mtime);
+  } catch { return []; }
+}
+
+// 进程内完成替换;失败自动回滚并把错误抛给上层(前端可提示)
+export function installUpdate({ newExe, targetExe, pid, markerFile, port, noOpen }) {
+  const src = path.resolve(String(newExe || ''));
+  const dst = path.resolve(String(targetExe || ''));
+  if (!/\.exe$/i.test(src) || !fs.existsSync(src)) throw new Error('新版本文件不存在或不是 exe');
+  if (!/\.exe$/i.test(dst) || !fs.existsSync(dst)) throw new Error('当前程序不是 exe,开发模式不支持自覆盖');
+  if (/^(node|bun)\.exe$/i.test(path.basename(dst))) throw new Error('当前是开发模式(node/bun),不支持自覆盖,请用打包后的 exe');
+  if (src.toLowerCase() === dst.toLowerCase()) throw new Error('新旧是同一个文件');
+
+  const backup = dst + '.bak';
+  // 1) 备份旧版:把当前运行中的 exe 改名(Windows 允许运行中重命名)
+  try {
+    if (fs.existsSync(backup)) fs.unlinkSync(backup);
+    fs.renameSync(dst, backup);
+  } catch (e) {
+    throw new Error('备份旧版失败(程序目录可能只读或受保护):' + ((e && e.message) || e));
+  }
+  // 2) 新版就位(原路径此刻已空)
+  try {
+    fs.copyFileSync(src, dst);
+  } catch (e) {
+    // 回滚:把备份改回原名,保持可运行
+    try { if (!fs.existsSync(dst)) fs.renameSync(backup, dst); } catch { /* ignore */ }
+    throw new Error('写入新版失败(程序目录可能只读或被占用):' + ((e && e.message) || e));
+  }
+  // 3) 清理下载包(失败无所谓)
+  try { fs.unlinkSync(src); } catch { /* ignore */ }
+
+  // 4) 写交接标记(端口/是否开页) → 交给 explorer 拉起新版
+  const marker = writeTakeover(markerFile, { port, noOpen: !!noOpen });
+  const launched = launchDetached(dst);
+  // 没拉起来就把标记撤掉,免得用户下次手动双击被当成"更新重启"白等 12 秒
+  if (!launched && marker) { try { fs.unlinkSync(marker); } catch { /* ignore */ } }
+
+  return { target: dst, source: src, backup, marker, launched, pid: pid || process.pid };
 }

@@ -288,6 +288,7 @@
       <div class="tx"><b id="ubTitle"></b><span id="ubDesc"></span></div>
       <div class="acts">
         <button class="btn primary small" id="ubDl" hidden>下载新版本</button>
+        <button class="btn primary small" id="ubInstall" hidden>安装并重启</button>
         <button class="btn small" id="ubRetry" hidden>重试检测</button>
         <a class="btn small" id="ubPage" target="_blank" rel="noreferrer" hidden>打开下载页</a>
         <button class="btn small dim" id="ubSkip" hidden>跳过此版本</button>
@@ -432,6 +433,7 @@
   var ubTitle = document.getElementById('ubTitle');
   var ubDesc = document.getElementById('ubDesc');
   var ubDl = document.getElementById('ubDl');
+  var ubInstall = document.getElementById('ubInstall');
   var ubRetry = document.getElementById('ubRetry');
   var ubPage = document.getElementById('ubPage');
   var ubSkip = document.getElementById('ubSkip');
@@ -451,7 +453,7 @@
     var cur = u.current || '';
     ubar.hidden = true;
     ubar.classList.remove('muted');
-    [ubDl, ubRetry, ubPage, ubSkip].forEach(function (b) { b.hidden = true; });
+    [ubDl, ubInstall, ubRetry, ubPage, ubSkip].forEach(function (b) { b.hidden = true; });
     hideBar();
     vchip.className = 'vchip';
 
@@ -469,7 +471,7 @@
       ubIc.textContent = '↑';
       ubTitle.textContent = '发现新版本 v' + u.latest;
       var sz = u.asset && u.asset.size ? '(' + fmtSize(u.asset.size) + ')' : '';
-      ubDesc.textContent = '当前 v' + cur + ',新版本 ' + (u.asset ? u.asset.name + ' ' + sz : '可在 Release 页下载') + '。下载后关掉本窗口,运行新程序即可。';
+      ubDesc.textContent = '当前 v' + cur + ',新版本 ' + (u.asset ? u.asset.name + ' ' + sz : '可在 Release 页下载') + '。下载后会显示「安装并重启」,一键自动覆盖旧版并重开,不用再手动删旧程序。';
       ubDl.hidden = false;
       ubSkip.hidden = false;
       ubPage.hidden = false;
@@ -543,6 +545,36 @@
     });
   });
 
+  ubInstall.addEventListener('click', function () {
+    var f = ubInstall.getAttribute('data-file') || '';
+    var v = (STATE.update && STATE.update.latest) || '';
+    ubInstall.hidden = true;
+    ubIc.textContent = '…';
+    ubTitle.textContent = '正在安装 v' + v + '…';
+    ubDesc.textContent = '正在覆盖旧版并重启,这个页面会短暂打不开,几秒后新版会自己重新打开。';
+    showBar('100%');
+    api('/api/update/install', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file: f, version: v })
+    }).then(function (r) {
+      if (!r || !r.ok) {
+        ubIc.textContent = '!';
+        ubTitle.textContent = '安装没成功';
+        ubDesc.textContent = ((r && r.error) || '未知原因') + '　可点「打开所在文件夹」手动覆盖,或用下载页手动下载。';
+        ubInstall.hidden = false;
+        return;
+      }
+      ubTitle.textContent = '安装完成,正在重启';
+      ubDesc.textContent = '若几秒后浏览器没有自动重开,手动双击程序,或稍后打开 http://127.0.0.1:8790/console(新版已装好)';
+      utoast('正在安装并重启…');
+    }).catch(function (e) {
+      ubIc.textContent = '!';
+      ubTitle.textContent = '安装没成功';
+      ubDesc.textContent = String((e && e.message) || e) + '　可点「打开所在文件夹」手动覆盖。';
+      ubInstall.hidden = false;
+    });
+  });
+
   function pollDownload(id) {
     var tick = 0;
     (function loop() {
@@ -560,12 +592,14 @@
           showBar('100%');
           ubIc.textContent = '✓';
           ubTitle.textContent = 'v' + (STATE.update && STATE.update.latest) + ' 已下载完成';
-          ubDesc.textContent = p.file + '　—— 关掉本窗口后运行它(可直接覆盖旧程序)';
+          ubDesc.textContent = '点「安装并重启」自动覆盖旧版并重新打开,不用再手动删旧程序。';
           ubDl.hidden = true;
           ubSkip.hidden = true;
+          ubInstall.hidden = false;
+          ubInstall.setAttribute('data-file', p.file || '');
           var openBtn = document.getElementById('ubOpen');
           if (!openBtn) {
-            openBtn = el('button', 'btn primary small', '打开所在文件夹');
+            openBtn = el('button', 'btn small', '打开所在文件夹');
             openBtn.id = 'ubOpen';
             openBtn.addEventListener('click', function () {
               api('/api/update/reveal', {

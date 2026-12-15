@@ -21,7 +21,20 @@
     webAiUrl: 'https://chat.deepseek.com/',  // 网页 AI 地址
     webAiRelay: 'http://127.0.0.1:8790',     // 本地中转服务(桥脚本经此收题,AI 页手动打开即可)
     webAiTimeout: 60,       // 等网页 AI 回复的超时(秒)
+    // 页面结构采集器(诊断用):默认关闭,GitHub 开源版不会采集/上报任何页面数据。
+    // 本地开发要采集时二选一:①把这里改成 true 重新 build;②不改代码,在油猴管理器的
+    // 本脚本「脚本数据/存储」里新增键 cxProbeDebug = true,刷新页面即生效(优先级更高)。
+    probeEnabled: false,
   };
+
+  // 采集器是否启用:独立 GM 调试键优先(方便不改代码开启),其次配置项,默认 false。
+  function probeOn() {
+    try {
+      const dbg = (typeof GM_getValue !== 'undefined') ? GM_getValue('cxProbeDebug', null) : null;
+      if (dbg !== null) return !!dbg;
+    } catch (e) { /* ignore */ }
+    return !!CONFIG.probeEnabled;
+  }
 
   let HAD_SAVED_CONFIG = false;   // 首次安装 = false:老版本迁移只对老存档生效,不覆盖新装默认值
   function loadConfig() {

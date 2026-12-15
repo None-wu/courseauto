@@ -19,7 +19,9 @@ npm run pack       # 打包成 dist/courseauto-vX.exe(单文件,见 tools/pack.m
 | 文件 | 作用 |
 |------|------|
 | `core.mjs` | **唯一一份**路由实现：安装向导、脚本分发、`/api/env`、`/api/webai/*` 中转、`/api/probe` 采集。客户版与开发版都复用它 |
-| `app.mjs` | 客户版入口：起服务 + 自动开浏览器 + 中转日志；打包成 exe 时资源(两个脚本 + 安装页)已内联，不依赖磁盘 |
+| `app.mjs` | 客户版入口：起服务 + 自动开浏览器 + 内存日志(不落盘) + 零残留清理；打包成 exe 时资源(两个脚本 + 安装页)已内联，不依赖磁盘 |
+| `prefs.mjs` | 浏览器偏好只存内存、不写 `prefs.json`；旧版遗留文件读一次即删，重启后偏好重置 |
+| `update.mjs` | 一键自覆盖 + explorer 独立拉起新版；下载包/备份/交接标记均为用完即删的临时文件 |
 | `setup.mjs` | 开发机入口：检测 → 启动 `server.mjs` → 用默认浏览器打开 `/setup` |
 | `detect.mjs` | 扫描 Chrome / Edge / Brave / Vivaldi 各 profile 的 `Extensions/*/manifest.json`，按扩展名识别 Tampermonkey、Violentmonkey、脚本猫（支持 `__MSG_` 本地化名称）；并从 `Secure Preferences` 读出「允许用户脚本」总开关状态 |
 | `pages/setup.html` | 四步安装向导（黑白主题）：装管理器 → 开「允许用户脚本」→ 装脚本 → 直接点进三个刷课网站；未就绪 3 秒重检、就绪后 10 秒 |

@@ -15,7 +15,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { createCore, APP_ID } from './core.mjs';
-import { checkUpdate, downloadProgress, startDownload } from './update.mjs';
+import { checkUpdate, downloadProgress, startDownload, listDownloads, installUpdate } from './update.mjs';
 import { BROWSER_CHOICES, detectBrowsers, loadPrefs, openByPref, savePrefs } from './prefs.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -23,13 +23,32 @@ const ROOT = path.join(__dirname, '..');
 const DEFAULT_PORT = 8790;
 
 const ARGV = process.argv.slice(2);
-const PORT = Number((ARGV.find((a) => /^--port=/.test(a)) || '').split('=')[1]) || DEFAULT_PORT;
-const NO_OPEN = ARGV.includes('--no-open');
+let PORT = Number((ARGV.find((a) => /^--port=/.test(a)) || '').split('=')[1]) || DEFAULT_PORT;
+let NO_OPEN = ARGV.includes('--no-open');
 const FORCE_SETUP = ARGV.includes('--setup');        // 本次强制打开安装向导(即使已经装过)
 const RESET_SETUP = ARGV.includes('--reset-setup');  // 清掉"向导已完成"标记,下次启动重新进向导
 
 // 采集到的页面结构落在用户数据目录:exe 可能被放在只读目录,不能写在自己旁边
 const DATA_DIR = path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), '.xuexitong-assistant'), 'XueXiTongAssistant');
+const TAKEOVER_FILE = path.join(DATA_DIR, 'takeover.json');
+const TAKE = readTakeover(TAKEOVER_FILE);            // 更新重启留下的交接信息(读完即删)
+// 更新重启拉起来的那个实例:端口/是否开页沿用旧进程,且端口被占时先等一会儿,
+// 别当成"已有实例在运行"直接退出(旧进程还要几百毫秒才真正消失)
+const TAKE_OVER = ARGV.includes('--takeover') || !!TAKE;
+if (TAKE && TAKE.port) PORT = TAKE.port;
+if (TAKE && TAKE.noOpen) NO_OPEN = true;
+
+function readTakeover(file) {
+  try {
+    const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+    try { fs.unlinkSync(file); } catch { /* ignore */ }
+    if (!j || Date.now() - Number(j.at || 0) > 10 * 60 * 1000) return null;   // 太旧的不算
+    const port = Number(j.port) || 0;
+    if (port < 1024 || port > 65535) return null;
+    return { port, noOpen: !!j.noOpen };
+  } catch { return null; }
+}
+
 const PROBE_DIR = path.join(DATA_DIR, 'probe');
 const UPDATE_DIR = path.join(DATA_DIR, 'updates');
 
@@ -286,6 +305,46 @@ async function localRoutes(req, res, url) {
     return true;
   }
 
+  if (p === '/api/update/list') {
+    json(res, 200, { ok: true, files: listDownloads(UPDATE_DIR), dir: UPDATE_DIR });
+    return true;
+  }
+
+  // 一键安装:替换动作在本进程内同步完成(运行中的 exe 可改名 → 备份 → 新版就位),
+  // 前端立刻拿到成功/失败。随后不是"立刻退出",而是交接:
+  // 让出端口 → 等新版真的应答 → 本进程才退出(先退会把刚拉起的子进程带走成空壳)。
+  // 交接不成功也没关系:新版已在原路径,本进程重新绑回端口继续服务。
+  if (p === '/api/update/install' && req.method === 'POST') {
+    const b = await readBody(req);
+    let file = path.resolve(String(b.file || ''));
+    const inDir = path.resolve(UPDATE_DIR);
+    if (!file || !file.startsWith(inDir + path.sep)) {
+      // 没指定文件就用更新目录里最新下载的那份
+      const latest = listDownloads(UPDATE_DIR)[0];
+      file = latest ? latest.file : '';
+    }
+    if (!file || !fs.existsSync(file)) { json(res, 400, { ok: false, error: '找不到已下载的新版 exe,请重新下载' }); return true; }
+    const targetExe = process.execPath;             // 当前正在运行的 exe
+    const pid = process.pid;
+    try {
+      const r = installUpdate({
+        newExe: file,
+        targetExe,
+        pid,
+        markerFile: TAKEOVER_FILE,
+        port: LIFE.port || PORT,
+        noOpen: NO_OPEN
+      });
+      console.log(`  [更新] 已替换为 v${String(b.version || '').slice(0, 20)},新版已拉起`);
+      json(res, 200, { ok: true, ...r });
+      // 新版已由 explorer 独立拉起(不在本进程树里),本进程退干净即可
+      setTimeout(() => exitApp('更新完成,新版已接管'), 600);
+    } catch (e) {
+      json(res, 400, { ok: false, error: String(e && e.message || e) });
+    }
+    return true;
+  }
+
   if (p === '/api/update/reveal' && req.method === 'POST') {
     const b = await readBody(req);
     const target = path.resolve(String(b.file || ''));
@@ -460,6 +519,24 @@ async function appRoutes(req, res, url) {
   return false;
 }
 
+/* 清掉上一版留下的 .bak(更新覆盖时旧 exe 会先改名成 .bak,新版再落到原路径)。
+   新版刚起来时旧进程可能还在退出路上,而它的镜像就是这个 .bak ——
+   Windows 不让删正在运行的 exe,一删就 EPERM,所以后台隔一会儿重试几次。 */
+function purgeBak() {
+  if (!/\.exe$/i.test(process.execPath)) return;   // 开发模式(node/bun)没有 .bak
+  const bak = process.execPath + '.bak';
+  let tries = 0;
+  const tick = () => {
+    try {
+      if (!fs.existsSync(bak)) return;
+      fs.unlinkSync(bak);
+      logLine('sys', '已清理旧版备份 ' + path.basename(bak));
+    } catch { /* 旧进程还占着,下一轮再试 */ }
+    if (fs.existsSync(bak) && ++tries < 40) setTimeout(tick, 500);   // 最多等 20 秒
+  };
+  setTimeout(tick, 300);
+}
+
 function exitApp(reason) {
   logLine('warn', `正在退出:${reason || '收到退出信号'}`);
   try { if (SERVER) SERVER.close(); } catch { /* ignore */ }
@@ -520,6 +597,18 @@ const server = await (async () => {
     return await listen(handler, PORT);
   } catch (e) {
     if (String(e.code) === 'EADDRINUSE') {
+      if (TAKE_OVER) {
+        // 更新重启:旧进程还在退出路上,端口会多占几百毫秒 —— 重试绑定,别急着退出
+        for (let i = 0; i < 60; i++) {
+          await new Promise((r) => setTimeout(r, 200));
+          try {
+            const s = await listen(handler, PORT);
+            console.log(`  [更新] 旧进程已退出,新版本接管端口 ${PORT}`);
+            return s;
+          } catch (e2) { if (String(e2.code) !== 'EADDRINUSE') throw e2; }
+        }
+        console.log('  [更新] 等端口超时,改走"复用已有实例"逻辑');
+      }
       if (await ping(PORT)) {
         banner(PORT, true);
         if (!NO_OPEN && PREFS.browser !== 'none') await openByPref(PREFS.browser || 'auto', PREFS.browserPath, urlOf(PORT));
@@ -542,6 +631,7 @@ const server = await (async () => {
 
 if (server) {
   const port = server.address().port;
+  purgeBak();          // 上一版升级时留下的 .bak 清掉,别让程序目录里躺着两份 exe
   banner(port, false);
   // 先把向导打开(用户不用等网络),更新检测在后台跑,结果由向导页轮询拿走
   runUpdateCheck(true).then(() => banner(port, false, { quiet: true })).catch(() => { /* 检测失败不影响启动 */ });

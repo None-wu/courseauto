@@ -359,6 +359,8 @@
   // 必须走 cxFetch(GM 特权请求):页面原生 fetch 会被学习通的 CSP 拦截,静默失败(踩过)
   // tag: 'judge'(判断题,默认) / 'choice'(选择题)
   function judgeReportStructure(el, why, tag) {
+    // 采集器默认关闭:开源版不采集/上报任何页面数据
+    if (typeof probeOn === 'function' && !probeOn()) return;
     if (judgeProbeCount >= 6) return;
     judgeProbeCount++;
     try {
@@ -1411,7 +1413,9 @@
     const isWorkEl = (el) => /questionLi|mark_item|question-item|q_item/.test(el.className || '');
     const workStyle = els.every(isWorkEl);
     const saveOnly = CONFIG.quizSaveOnly === true;   // 仅保存 = 只点「暂存」不提交;作业模块固定仅保存,不受此项影响
-    const saveKey = saveOnly ? ((curChapterName || '') + '|' + String(iframe.src || '').slice(-60)) : '';
+    // 记账 key 以 URL chapterId 为主(稳定、唯一);章节名仅作补充。
+    // 旧的纯章节名 key 在章节名读错时会跨章串 key,把没做过的作业误判成"已暂存过"而跳过。
+    const saveKey = saveOnly ? ((readChapterId() || curChapterName || '') + '|' + String(iframe.src || '').slice(-60)) : '';
     if (saveOnly && isQuizSaved(saveKey)) {
       log('↷ 仅保存模式:这份测验此前已填答并暂存过,跳过以防重复做题', 'info');
       return;
@@ -1652,17 +1656,75 @@
   // 当前章节名与任务点名:让运行日志直接告诉用户是哪一章的哪个节点,不用自己翻
   let curChapterName = '';
   let curNodeName = '';
+
+  // URL 里的 chapterId 是稳定、唯一的章节标识,不受目录树渲染时序影响。
+  // 页面未加载完时目录树是空的,单靠章节名会读到残留/默认节点(如"1.1 质点的运动描述"),
+  // 导致串章、误判完成、误切章。所有"认章节"的地方都以 chapterId 为准。
+  function readChapterId() {
+    try {
+      const m = String(location.href || '').match(/[?&]chapterId=([^&#]+)/);
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (e) { return ''; }
+  }
+
+  // 目录树是否已渲染出真实章节节点(而不是空壳 #coursetree)。
+  // 采集样本显示加载早期 "#coursetree" 为空、自检失败,此时读章节名必然是错的。
+  function catalogReady() {
+    try {
+      const tree = document.querySelector('#coursetree');
+      if (!tree) return false;
+      if (tree.querySelector('.posCatalog_select, .posCatalog_name, li')) return true;
+      // 有些版本节点不带这些类,但目录里会出现带 chapterId 的可点节点
+      return !!tree.querySelector('[chapterid], [data-chapterid], [onclick*="chapterId"]');
+    } catch (e) { return false; }
+  }
+
+  // 按 URL 的 chapterId 在目录树里找"当前章"节点,取它的可读名称。
+  // 学习通目录节点常见:data/chapterid 属性、onclick 里带 chapterId、或 a 的 href 带 chapterId。
+  function nameByIdFromCatalog(chapterId) {
+    if (!chapterId) return '';
+    try {
+      const tree = document.querySelector('#coursetree');
+      if (!tree) return '';
+      // 遍历目录树里所有可能的节点:属性带 chapterId、onclick/href 里带 chapterId,
+      // 以及选中的 posCatalog_select —— 兼容学习通多种目录实现。
+      const nodes = Array.from(tree.querySelectorAll('*'));
+      for (const n of nodes) {
+        let hit = false;
+        for (const a of (n.attributes || [])) {
+          const v = String(a.value || '');
+          if (v && v.indexOf(chapterId) >= 0 &&
+              (/chapterid/i.test(a.name) || /onclick|href|data/i.test(a.name))) { hit = true; break; }
+        }
+        if (!hit) continue;
+        const nm = n.querySelector('.posCatalog_name') || (n.classList && n.classList.contains('posCatalog_name') ? n : null);
+        const src = nm || n;
+        const t = String(src.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t && t.length <= 60 && /\S/.test(t)) return t;
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
   function readChapterName() {
-    const sels = ['.posCatalog_select .posCatalog_name', '.posCatalog_select', '#curChapterName',
-      '.prev_white .prev_white_name', '.prev_white', '.chapterName', '.catalog_name'];
-    for (const s of sels) {
-      try {
-        const el = document.querySelector(s);
-        const t = el ? String(el.textContent || '').replace(/\s+/g, ' ').trim() : '';
-        if (t && t.length <= 60) return t;
-      } catch (e) { /* ignore */ }
+    const cid = readChapterId();
+    // ① 最准:URL chapterId → 目录节点文字
+    const byId = nameByIdFromCatalog(cid);
+    if (byId) return byId;
+    // ② 目录树当前选中节点(要求目录已渲染,避免读到空树里的残留)
+    if (catalogReady()) {
+      const sels = ['.posCatalog_select .posCatalog_name', '.posCatalog_select', '#curChapterName',
+        '.prev_white .prev_white_name', '.prev_white', '.chapterName', '.catalog_name'];
+      for (const s of sels) {
+        try {
+          const el = document.querySelector(s);
+          const t = el ? String(el.textContent || '').replace(/\s+/g, ' ').trim() : '';
+          if (t && t.length <= 60) return t;
+        } catch (e) { /* ignore */ }
+      }
     }
-    try { return String(document.title || '').split(/[-_|]/)[0].trim().slice(0, 60); } catch (e) { return ''; }
+    // ③ 目录树没渲染好时,宁可返回空(让调用方等待),也别用残留/默认节点冒充当前章
+    return '';
   }
 
   /* ==================== 仅保存模式:已暂存测验的记账 ==================== */
@@ -2424,15 +2486,30 @@
   }
 
   // 任务点是否已完成:老版把 ans-job-finished 挂在卡片外层,新版挂在自己身上或内部图标上
+  // ⚠ 关键:只能在"这个 icon 专属"的范围内找完成标记。学习通新版章节页里,多个任务点图标
+  //   常共用一个父容器;若用 p.querySelector('.ans-job-finished') 或父容器文本匹配"已完成",
+  //   只要同容器里有任何一个任务完成,其余未完成节点都会被误判为完成(用户反馈的"没做完却显示完成")。
   function jobFinished(icon) {
     try {
       if (!icon) return false;
+      // 1) icon 自身的完成标记(新旧版主路径,最可靠)
       if (icon.classList && icon.classList.contains('ans-job-finished')) return true;
+      const title = String(icon.title || icon.getAttribute('aria-label') || '');
+      if (/已完成|已完成学习|学习完成/.test(title)) return true;
+      // 2) 老版把标记挂在卡片外层:只认"专属这个 icon"的父级。
+      //    父级里若含多个 .ans-job-icon,说明它是任务列表容器,兄弟节点的完成不能代表本节点。
       const p = icon.parentElement;
-      if (p && p.classList && p.classList.contains('ans-job-finished')) return true;
-      if (p && p.querySelector && p.querySelector('.ans-job-finished')) return true;
-      const t = String(((p || icon).textContent) || '').slice(0, 80);
-      if (/已完成/.test(t)) return true;
+      if (!p) return false;
+      const iconsIn = (node) => {
+        try { return node && node.querySelectorAll ? node.querySelectorAll('.ans-job-icon').length : 0; }
+        catch (e) { return 0; }
+      };
+      if (iconsIn(p) <= 1) {
+        if (p.classList && p.classList.contains('ans-job-finished')) return true;
+        // 老版有的在卡片外再套一层包装,向上只认一层且同样要求"专属本节点"
+        const gp = p.parentElement;
+        if (gp && iconsIn(gp) <= 1 && gp.classList && gp.classList.contains('ans-job-finished')) return true;
+      }
     } catch (e) { /* ignore */ }
     return false;
   }
@@ -2464,7 +2541,24 @@
       return;
     }
     try { if (typeof window.scroll2Job === 'function') window.scroll2Job(); } catch (e) { /* ignore */ }
+    // ⚠ 章节识别必须等目录树真正渲染出来。采集样本证明:页面加载早期 #coursetree 为空,
+    // 此时读到的"当前章节"是残留的默认节点(1.1 质点的运动描述),与 URL chapterId 无关。
+    // 基于错误章节名 + 残缺任务点扫描,就会把没做完的作业判成"已完成/已处理"并误切章。
+    const chapterId = readChapterId();
+    // 真实学习通页有 chapterId + #coursetree:等目录渲染完再读章节名(最多 10s),
+    // 避免加载早期读到残留的默认节点。mock/特殊页没有这套结构,读不到也不干等。
+    if (chapterId) {
+      for (let i = 0; i < 20 && !catalogReady(); i++) await sleep(0.5);
+    }
     curChapterName = readChapterName();
+    if (!curChapterName) {
+      // 有 chapterId 却仍读不到章节名 = 目录还没好,暂缓本轮,下次轮询再进
+      if (chapterId) {
+        log(`⏳ 目录树尚未渲染出章节节点(chapterId ${chapterId}),暂缓扫描以免误判`, 'warn');
+        return;
+      }
+      curChapterName = '当前章节';   // 无目录树的页面(如模拟页):占位,不影响扫描
+    }
     // 等卡片渲染完再判断结构:刚切章节时立刻数任务点容易数到 0,导致整章被跳成"新版结构"
     const cardsReady = () => {
       try {
@@ -2502,7 +2596,7 @@
       try {
         const f = ic.parentElement ? ic.parentElement.querySelector('iframe') : null;
         if (!f || !isWorkSrc(f.src)) return false;
-        return isQuizSaved((curChapterName || '') + '|' + String(f.src || '').slice(-60));
+        return isQuizSaved((readChapterId() || curChapterName || '') + '|' + String(f.src || '').slice(-60));
       } catch (e) { return false; }
     };
     const total = listIcons().length;
@@ -2518,7 +2612,7 @@
       await newChapterLoop(cardsWin);
       return;
     }
-    log(`📚 当前章节:${curChapterName || '未识别'},共 ${total} 个任务点`, 'ok');
+    log(`📚 当前章节:${curChapterName || '未识别'}${chapterId ? ` (chapterId ${chapterId})` : ''},共 ${total} 个任务点`, 'ok');
 
     // 复检:一轮跑完重新数"还没完成"的任务点,最多 3 轮。
     // 原实现只扫一遍就切下一章 —— 卡在懒加载/超时/临时失败上的节点会被永久跳过,
@@ -2529,8 +2623,20 @@
     for (let round = 1; round <= MAX_ROUNDS; round++) {
       if (runAborted()) return;
       const icons = listIcons();
+      // 分开统计:真正完成 / 仅保存记账排除 / 待处理。文案必须反映真实原因,
+      // 否则"仅保存"的测验明明平台仍标未完成,日志却谎报"全部完成(含仅保存过的测验)",
+      // 用户会误以为那些作业已经做完。
+      const savedIcons = icons.filter((ic) => iconSaved(ic));
       const todo = icons.filter((ic) => !jobFinished(ic) && !iconSaved(ic));
-      if (!todo.length) { left = 0; log(`✓ 本章任务点全部完成${icons.length && todo.length < icons.length ? '(含仅保存过的测验)' : ''}(${icons.length} 个)`, 'ok'); break; }
+      if (!todo.length) {
+        left = 0;
+        const finishedCnt = icons.length - savedIcons.length;
+        const tail = savedIcons.length
+          ? `(真正完成 ${finishedCnt} 个 + 仅保存记账 ${savedIcons.length} 个)`
+          : `(${icons.length} 个)`;
+        log(`✓ 本章任务点已处理完${tail}`, 'ok');
+        break;
+      }
       log(`第 ${round}/${MAX_ROUNDS} 轮扫描:共 ${icons.length} 个任务点,待处理 ${todo.length} 个`);
       for (let idx = 0; idx < icons.length; idx++) {
         const icon = icons[idx];
@@ -2594,8 +2700,11 @@
       await waitIconsSettled(cardsWin);
       if (runAborted()) return;
       const nowIcons = listIcons();
+      const nowSaved = nowIcons.filter((ic) => iconSaved(ic)).length;
+      const reallyDone = nowIcons.filter((ic) => jobFinished(ic)).length;
       left = nowIcons.filter((ic) => !jobFinished(ic) && !iconSaved(ic)).length;
-      log(`第 ${round} 轮结束:${nowIcons.length - left}/${nowIcons.length} 个任务点已完成`, left ? 'warn' : 'ok');
+      log(`第 ${round} 轮结束:真正完成 ${reallyDone}/${nowIcons.length} 个` +
+        (nowSaved ? `,另有 ${nowSaved} 个仅保存未提交(平台仍显示未完成)` : ''), left ? 'warn' : 'ok');
       if (!left) break;
       if (round < MAX_ROUNDS) log(`🔁 还有 ${left} 个任务点未完成,开始复检第 ${round + 1} 轮`, 'warn');
     }

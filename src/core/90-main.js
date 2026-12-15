@@ -62,8 +62,72 @@
         cls: (f.className || '').toString().slice(0, 80),
         sameOrigin: (function () { try { return !!f.contentDocument; } catch (e) { return false; } })()
       })),
-      containers: pick('[class*=catalog],[class*=catalogue],[class*=chapter],[class*=lesson],[class*=menu],[class*=catalog],[class*=task],[class*=job]'),
+      containers: pick('[class*=catalog],[class*=catalogue],[class*=chapter],[class*=lesson],[class*=menu],[class*=task],[class*=job]'),
+      // 目录树节点:用于校准"当前章节"识别(页面加载早期树为空,是章节名读错的根因)
+      catalogNodes: (function () {
+        try {
+          const tree = document.querySelector('#coursetree') || document.querySelector('.posCatalog');
+          if (!tree) return [];
+          return Array.from(tree.querySelectorAll('*')).filter((n) => {
+            const t = String(n.textContent || '');
+            return t && t.length <= 80 && (n.getAttribute('onclick') || n.getAttribute('chapterid') ||
+              n.getAttribute('data-chapterid') || n.className);
+          }).slice(0, 24).map((n) => ({
+            tag: n.tagName,
+            cls: (n.className || '').toString().slice(0, 120),
+            attrs: Array.from(n.attributes || []).slice(0, 8).map((a) => a.name + '=' + String(a.value).slice(0, 100)),
+            text: probeClip(n.textContent, 80)
+          }));
+        } catch (e) { return []; }
+      })(),
       questionCandidates: candidates,
+      // 解密运行时诊断脚本实际用的字体/乱码/匹配结果(离线用 fonttools 精确破解的关键)
+      fontDiag: (function () {
+        try { return typeof _fontDiag !== 'undefined' ? _fontDiag : null; } catch (e) { return null; }
+      })(),
+      fontBase64: (function () {
+        // 直接复用脚本提取到的同一段 base64,确保离线分析的字体与运行时完全一致
+        try {
+          if (typeof _fontDiag === 'undefined' || !_fontDiag.base64Found) return '';
+          const b = extractFontBase64(document);
+          return b || '';
+        } catch (e) { return ''; }
+      })(),
+      // 加密字体本体:字形比对的模糊匹配不可靠,必须拿真实字体做轮廓级精确分析
+      fontFaces: (function () {
+        const out = [];
+        try {
+          for (const st of document.querySelectorAll('style')) {
+            const t = st.textContent || '';
+            const re = /@font-face\s*\{[^}]*\}/gi;
+            let m;
+            while ((m = re.exec(t))) {
+              const rule = m[0];
+              const fam = (rule.match(/font-family\s*:\s*['"]?([^;'"]+)/i) || [])[1] || '';
+              const b64 = (rule.match(/base64\s*,\s*([\w+/=]+)/i) || [])[1] || '';
+              const urlm = (rule.match(/url\s*\(\s*['"]?(data:[^'")]+|https?:[^'")]+)/i) || [])[1] || '';
+              if (b64 || urlm) out.push({ family: fam.trim(), base64: b64, url: urlm.slice(0, 300), css: probeClip(rule, 300) });
+            }
+          }
+        } catch (e) { /* ignore */ }
+        return out.slice(0, 12);
+      })(),
+      // 乱码样本:保留原始码点(U+XXXX),JSON 会精确转义,便于离线分析字形→字符映射
+      cipherSamples: (function () {
+        const out = [];
+        try {
+          const els = Array.from(document.querySelectorAll('.font-cxsecret')).slice(0, 20);
+          for (const el of els) {
+            const raw = String(el.textContent || '');
+            out.push({
+              cls: (el.className || '').toString().slice(0, 80),
+              text: probeClip(raw, 160),
+              codepoints: Array.from(raw).slice(0, 120).map((c) => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0'))
+            });
+          }
+        } catch (e) { /* ignore */ }
+        return out;
+      })(),
       buttons: Array.from(document.querySelectorAll('button,a,div[class*=btn],[class*=button]')).slice(0, 40)
         .map((b) => ({ text: probeClip(b.textContent, 20), cls: (b.className || '').toString().slice(0, 80), tag: b.tagName }))
         .filter((b) => b.text)
@@ -71,6 +135,8 @@
   }
 
   function sendProbe(reason) {
+    // 采集器默认关闭:开源版不采集/上报任何页面数据;仅本地开发显式开启才工作
+    if (typeof probeOn === 'function' && !probeOn()) return null;
     try {
       const data = JSON.stringify(collectProbe());
       cxFetch(PROBE_URL, {
@@ -112,7 +178,8 @@
         // 选择器失配:明确报错(而不是静默没反应),并把页面结构带回去便于修适配器
         try { initPanel(); } catch (e) { /* ignore */ }
         log(`⚠ ${a.name} 页面结构自检未通过:${detail || '未找到预期节点'}`, 'err');
-        log('  可能是平台改版,或页面还没加载完;已尝试采集页面结构', 'warn');
+        const probeActive = (typeof probeOn === 'function' && probeOn());
+        log('  可能是平台改版,或页面还没加载完;' + (probeActive ? '已采集页面结构' : '采集器默认关闭(本地开发可在脚本数据里设 cxProbeDebug=true 开启)'), 'warn');
         sendProbe('selfCheck-failed');
         if (a.hardFail) return;
       }

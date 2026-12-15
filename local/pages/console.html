@@ -332,6 +332,7 @@
         <div class="bar" id="ubBar" hidden><i id="ubBarIn"></i></div>
         <div class="uacts">
           <button class="btn primary small" id="ubDl" hidden>下载新版本</button>
+          <button class="btn primary small" id="ubInstall" hidden>安装并重启</button>
           <button class="btn small" id="ubReveal" hidden>打开所在文件夹</button>
           <a class="btn small" id="ubPage" target="_blank" rel="noreferrer" hidden>打开下载页</a>
           <button class="btn small dim" id="ubSkip" hidden>跳过此版本</button>
@@ -673,6 +674,7 @@
     // 各分支都是 return 提前结束,统一放到本轮尾声再同步按钮区显隐
     setTimeout(syncUpdateActs, 0);
     $('ubDl').hidden = true;
+    $('ubInstall').hidden = true;
     $('ubReveal').hidden = true;
     $('ubSkip').hidden = true;
     $('ubPage').hidden = true;
@@ -694,7 +696,7 @@
     $('ubTitle').textContent = '发现新版本 v' + u.latest + (skipped ? '(已跳过)' : '');
       $('ubDesc').textContent = '当前 v' + cur
         + (u.asset ? (' · ' + u.asset.name + (u.asset.size ? ' ' + fmtSize(u.asset.size) : '')) : '')
-        + '。下载完关掉本程序,运行新 exe 覆盖安装;装好后务必回到本页点右上角「安装向导」重新更新脚本,否则浏览器里跑的还是旧版。';
+        + '。点「下载新版本」后会出现「安装并重启」,一键自动覆盖旧版并重开,不用再手动删旧程序;装好后回到本页点右上角「安装向导」重新更新脚本,否则浏览器里跑的还是旧版。';
       $('ubDl').hidden = false;
       $('ubDl').textContent = skipped ? ('仍要下载 v' + u.latest) : ('下载新版本 v' + u.latest);
       $('ubPage').hidden = false;
@@ -759,9 +761,11 @@
           showBar(100);
           $('ubIc').textContent = '✓';
           $('ubTitle').textContent = 'v' + UPD.latest + ' 已下载完成';
-          $('ubDesc').textContent = (p.file || '') + ' —— 关掉本程序后运行它(可直接覆盖旧程序);装好后请先点右上角「安装向导」重新更新脚本';
+          $('ubDesc').textContent = '点「安装并重启」自动覆盖旧版并重新打开(不用再手动删旧程序);不想现在装可点「打开所在文件夹」。装好后请点右上角「安装向导」重新更新脚本';
           $('ubDl').hidden = true;
           $('ubSkip').hidden = true;
+          $('ubInstall').hidden = false;
+          $('ubInstall').setAttribute('data-file', p.file || '');
           $('ubReveal').hidden = false;
           $('ubReveal').setAttribute('data-file', p.file || '');
           toast('新版本已下载完成');
@@ -816,6 +820,32 @@
     }).then(function (r) {
       if (!r || !r.ok) toast((r && r.error) || '打不开文件夹');
     }).catch(function () { toast('打不开文件夹'); });
+  };
+
+  // 一键安装:后端在进程内完成替换,再用 explorer 独立拉起新版,随后本程序退出
+  $('ubInstall').onclick = function () {
+    var f = this.getAttribute('data-file') || '';
+    var v = (UPD && UPD.latest) || '';
+    showBar(100);
+    $('ubIc').textContent = '…';
+    $('ubTitle').textContent = '正在安装 v' + v + '…';
+    $('ubDesc').textContent = '正在覆盖旧版并重启,这个页面会短暂打不开,几秒后新版会自己重新打开。';
+    $('ubInstall').hidden = true;
+    $('ubReveal').hidden = true;
+    api('/api/update/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file: f, version: v })
+    }).then(function (r) {
+      if (!r || !r.ok) {
+        failDl((r && r.error) || '安装没成功,可改用「打开所在文件夹」手动覆盖');
+        return;
+      }
+      toast('正在安装并重启…');
+      // 后端已经在进程内完成替换,约 600ms 后退出;这里只做视觉收尾,不轮询(进程马上没了)
+      $('ubTitle').textContent = '安装完成,正在重启';
+      $('ubDesc').textContent = '若几秒后浏览器没有自动重开,手动双击程序或访问 http://127.0.0.1:8790/console 即可(新版已装好)';
+    }).catch(function (e) { failDl(String((e && e.message) || e)); });
   };
 
   /* ---- 本机设置:打开方式 + 中转地址 ---- */
