@@ -79,7 +79,7 @@ npm run setup
 <details>
 <summary><b>方式 C：免安装 exe(Windows)</b></summary>
 
-👉 **[下载 courseauto-v1.6.1.exe](https://github.com/None-wu/courseauto/releases/latest)**(单文件,含网页 AI 中转;
+👉 **[下载 courseauto-v1.7.0.exe](https://github.com/None-wu/courseauto/releases/latest)**(单文件,含网页 AI 中转;
 压缩包与使用说明在同一个 Release 里)
 
 双击 exe 后会在浏览器里打开页面,按情况分两条路:
