@@ -36,6 +36,10 @@
 > 🎬 **不想看文档?** 跟着视频装一遍:[安装教程视频(约 100 MB,mp4)](https://github.com/None-wu/courseauto/releases/download/v1.6.0/install-guide.mp4)
 > —— 覆盖下载 exe、装油猴、装脚本。
 
+### 答题演示
+
+https://github.com/user-attachments/assets/3016c19b-a1fd-422c-99bf-b58a06c55889
+
 ## 📸 界面预览
 
 <table>
