@@ -38,7 +38,7 @@
 
 ### 答题演示
 
-https://github.com/user-attachments/assets/3016c19b-a1fd-422c-99bf-b58a06c55889
+https://github.com/user-attachments/assets/2ddb0792-4795-49e4-9317-af6e7afec77a
 
 ## 📸 界面预览
 
